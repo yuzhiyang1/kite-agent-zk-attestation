@@ -37,7 +37,7 @@ jobs:
       - name: Build
         run: npm run build
       - name: Private in-process EVM contract suite
-        run: npm run test:contracts
+        run: node --test test-contracts/*.evm.mjs
       - name: Verify tracked manifests remain unchanged
         run: git diff --exit-code -- package.json package-lock.json
       - name: Record existing lint dependency limitation
