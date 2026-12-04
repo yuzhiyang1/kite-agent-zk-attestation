@@ -1,0 +1,356 @@
+name: Exact ZK epoch cache reset source validation
+on:
+  push:
+    branches: [codex/validate-zk-epoch-cache-reset-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 48b63163b5bc7a7bdbf536cccc18d23bed3ae60d
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "48b63163b5bc7a7bdbf536cccc18d23bed3ae60d"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 20
+      - name: Resolve dependencies and record known baseline lock metadata
+        env:
+          CHECK_MODE: install
+          BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
+        run: |
+          python <<'PY'
+          """双平台验证适配器：只允许已确认的基线工具限制，不吞掉新的安装/测试错误。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          mode=os.environ['CHECK_MODE']
+          npm=['cmd','/c','npm'] if os.name=='nt' else ['npm']
+
+          def run(args,check=True):
+              q=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
+              raw=q.stdout+q.stderr
+              print(raw,flush=True)
+              if check:assert q.returncode==0,(args,q.returncode,raw[-1600:])
+              return q,raw
+
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+
+          if mode=='install':
+              q,raw=run([*npm,'ci','--ignore-scripts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert 'EBADPLATFORM' in raw and 'fsevents' in raw and 'darwin' in raw,'Unexpected clean-install failure; no generic bypass'
+                  run([*npm,'install','--ignore-scripts','--package-lock=false'])
+              selected={}
+              lock=json.loads(Path('package-lock.json').read_text())
+              for name in ['viem','zod','vitest','ganache','typescript']:
+                  installed=json.loads(Path('node_modules',name,'package.json').read_text())['version']
+                  selected[name]=dict(installed=installed,locked=lock['packages']['node_modules/'+name]['version'])
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('DEPENDENCY_INSTALL '+json.dumps(dict(canonicalCleanExit=q.returncode,knownBaselineFseventsFailure=fallback,fallbackUsed=fallback,manifestsUnchanged=True,selectedVersions=selected)),flush=True)
+          elif mode=='contracts':
+              q,raw=run([*npm,'run','test:contracts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert os.name=='nt' and 'Could not find' in raw and '*.evm.mjs' in raw,'Unexpected contract-script failure'
+                  files=sorted(str(p) for p in Path('test-contracts').glob('*.evm.mjs'))
+                  assert len(files)==2
+                  q2,raw=run(['node','--test',*files])
+              assert re.search(r'(?m)^# tests 14\s*$',raw) and re.search(r'(?m)^# pass 14\s*$',raw) and re.search(r'(?m)^# fail 0\s*$',raw)
+              print('CONTRACT_SUITE '+json.dumps(dict(canonicalScriptExit=q.returncode,knownWindowsGlobFailure=fallback,explicitFileFallback=fallback,total=14,passed=14,failed=0)),flush=True)
+          elif mode=='original':
+              source=Path('src/attestation.ts')
+              test='test/epoch-cache-reset.test.ts'
+              fixed=source.read_bytes()
+              fixed_blob=git('hash-object','--path='+str(source),str(source))
+              test_blob=git('hash-object','--path='+test,test)
+              base=os.environ['BASE_SHA']
+              run(['git','fetch','origin',base,'--depth=1'])
+              try:
+                  source.write_bytes(subprocess.check_output(['git','show',base+':src/attestation.ts']))
+                  original_blob=git('hash-object','--path='+str(source),str(source))
+                  original_expected=git('rev-parse',base+':src/attestation.ts')
+                  assert original_blob==original_expected
+                  q,raw=run(['node','node_modules/vitest/vitest.mjs','run',test,'--reporter=json','--outputFile','epoch-cache-original.json'],False)
+                  data=json.loads(Path('epoch-cache-original.json').read_text())
+                  counts={k:data[k] for k in ['numTotalTests','numPassedTests','numFailedTests','numPendingTests']}
+                  assert q.returncode==1 and counts==dict(numTotalTests=7,numPassedTests=2,numFailedTests=5,numPendingTests=0),(q.returncode,counts)
+                  failed=[x for row in data['testResults'] for x in row['assertionResults'] if x['status']=='failed']
+                  assert len(failed)==5 and all(any(message.startswith('expected ') for message in x['failureMessages']) for x in failed),'Fixture/runtime failures are not business evidence'
+                  print('ORIGINAL_EPOCH_CACHE '+json.dumps(dict(counts=counts,sourceBlob=original_blob,testBlob=test_blob,failedNames=[x['fullName'] for x in failed])),flush=True)
+              finally:
+                  source.write_bytes(fixed)
+              assert git('hash-object','--path='+str(source),str(source))==fixed_blob
+              assert git('hash-object','--path='+test,test)==test_blob
+              run(['git','diff','--exit-code','--','src/attestation.ts',test])
+              print('FIXED_EPOCH_CACHE_RESTORED '+json.dumps(dict(sourceBlob=fixed_blob,testBlob=test_blob)),flush=True)
+          elif mode=='limitations':
+              package=json.loads(Path('package.json').read_text())
+              assert not package.get('dependencies',{}).get('eslint') and not package.get('devDependencies',{}).get('eslint')
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('BASELINE_LINT '+json.dumps(dict(available=False,reason='Declared ESLint command has no ESLint dependency; no lint pass claimed')),flush=True)
+          else:raise ValueError(mode)
+          PY
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Full Vitest suite
+        run: npm test -- --reporter=verbose
+      - name: Build
+        run: npm run build
+      - name: Complete EVM suite and canonical command diagnostic
+        env:
+          CHECK_MODE: contracts
+          BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
+        run: |
+          python <<'PY'
+          """双平台验证适配器：只允许已确认的基线工具限制，不吞掉新的安装/测试错误。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          mode=os.environ['CHECK_MODE']
+          npm=['cmd','/c','npm'] if os.name=='nt' else ['npm']
+
+          def run(args,check=True):
+              q=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
+              raw=q.stdout+q.stderr
+              print(raw,flush=True)
+              if check:assert q.returncode==0,(args,q.returncode,raw[-1600:])
+              return q,raw
+
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+
+          if mode=='install':
+              q,raw=run([*npm,'ci','--ignore-scripts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert 'EBADPLATFORM' in raw and 'fsevents' in raw and 'darwin' in raw,'Unexpected clean-install failure; no generic bypass'
+                  run([*npm,'install','--ignore-scripts','--package-lock=false'])
+              selected={}
+              lock=json.loads(Path('package-lock.json').read_text())
+              for name in ['viem','zod','vitest','ganache','typescript']:
+                  installed=json.loads(Path('node_modules',name,'package.json').read_text())['version']
+                  selected[name]=dict(installed=installed,locked=lock['packages']['node_modules/'+name]['version'])
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('DEPENDENCY_INSTALL '+json.dumps(dict(canonicalCleanExit=q.returncode,knownBaselineFseventsFailure=fallback,fallbackUsed=fallback,manifestsUnchanged=True,selectedVersions=selected)),flush=True)
+          elif mode=='contracts':
+              q,raw=run([*npm,'run','test:contracts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert os.name=='nt' and 'Could not find' in raw and '*.evm.mjs' in raw,'Unexpected contract-script failure'
+                  files=sorted(str(p) for p in Path('test-contracts').glob('*.evm.mjs'))
+                  assert len(files)==2
+                  q2,raw=run(['node','--test',*files])
+              assert re.search(r'(?m)^# tests 14\s*$',raw) and re.search(r'(?m)^# pass 14\s*$',raw) and re.search(r'(?m)^# fail 0\s*$',raw)
+              print('CONTRACT_SUITE '+json.dumps(dict(canonicalScriptExit=q.returncode,knownWindowsGlobFailure=fallback,explicitFileFallback=fallback,total=14,passed=14,failed=0)),flush=True)
+          elif mode=='original':
+              source=Path('src/attestation.ts')
+              test='test/epoch-cache-reset.test.ts'
+              fixed=source.read_bytes()
+              fixed_blob=git('hash-object','--path='+str(source),str(source))
+              test_blob=git('hash-object','--path='+test,test)
+              base=os.environ['BASE_SHA']
+              run(['git','fetch','origin',base,'--depth=1'])
+              try:
+                  source.write_bytes(subprocess.check_output(['git','show',base+':src/attestation.ts']))
+                  original_blob=git('hash-object','--path='+str(source),str(source))
+                  original_expected=git('rev-parse',base+':src/attestation.ts')
+                  assert original_blob==original_expected
+                  q,raw=run(['node','node_modules/vitest/vitest.mjs','run',test,'--reporter=json','--outputFile','epoch-cache-original.json'],False)
+                  data=json.loads(Path('epoch-cache-original.json').read_text())
+                  counts={k:data[k] for k in ['numTotalTests','numPassedTests','numFailedTests','numPendingTests']}
+                  assert q.returncode==1 and counts==dict(numTotalTests=7,numPassedTests=2,numFailedTests=5,numPendingTests=0),(q.returncode,counts)
+                  failed=[x for row in data['testResults'] for x in row['assertionResults'] if x['status']=='failed']
+                  assert len(failed)==5 and all(any(message.startswith('expected ') for message in x['failureMessages']) for x in failed),'Fixture/runtime failures are not business evidence'
+                  print('ORIGINAL_EPOCH_CACHE '+json.dumps(dict(counts=counts,sourceBlob=original_blob,testBlob=test_blob,failedNames=[x['fullName'] for x in failed])),flush=True)
+              finally:
+                  source.write_bytes(fixed)
+              assert git('hash-object','--path='+str(source),str(source))==fixed_blob
+              assert git('hash-object','--path='+test,test)==test_blob
+              run(['git','diff','--exit-code','--','src/attestation.ts',test])
+              print('FIXED_EPOCH_CACHE_RESTORED '+json.dumps(dict(sourceBlob=fixed_blob,testBlob=test_blob)),flush=True)
+          elif mode=='limitations':
+              package=json.loads(Path('package.json').read_text())
+              assert not package.get('dependencies',{}).get('eslint') and not package.get('devDependencies',{}).get('eslint')
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('BASELINE_LINT '+json.dumps(dict(available=False,reason='Declared ESLint command has no ESLint dependency; no lint pass claimed')),flush=True)
+          else:raise ValueError(mode)
+          PY
+      - name: Actual original relay with identical final regressions
+        env:
+          CHECK_MODE: original
+          BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
+        run: |
+          python <<'PY'
+          """双平台验证适配器：只允许已确认的基线工具限制，不吞掉新的安装/测试错误。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          mode=os.environ['CHECK_MODE']
+          npm=['cmd','/c','npm'] if os.name=='nt' else ['npm']
+
+          def run(args,check=True):
+              q=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
+              raw=q.stdout+q.stderr
+              print(raw,flush=True)
+              if check:assert q.returncode==0,(args,q.returncode,raw[-1600:])
+              return q,raw
+
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+
+          if mode=='install':
+              q,raw=run([*npm,'ci','--ignore-scripts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert 'EBADPLATFORM' in raw and 'fsevents' in raw and 'darwin' in raw,'Unexpected clean-install failure; no generic bypass'
+                  run([*npm,'install','--ignore-scripts','--package-lock=false'])
+              selected={}
+              lock=json.loads(Path('package-lock.json').read_text())
+              for name in ['viem','zod','vitest','ganache','typescript']:
+                  installed=json.loads(Path('node_modules',name,'package.json').read_text())['version']
+                  selected[name]=dict(installed=installed,locked=lock['packages']['node_modules/'+name]['version'])
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('DEPENDENCY_INSTALL '+json.dumps(dict(canonicalCleanExit=q.returncode,knownBaselineFseventsFailure=fallback,fallbackUsed=fallback,manifestsUnchanged=True,selectedVersions=selected)),flush=True)
+          elif mode=='contracts':
+              q,raw=run([*npm,'run','test:contracts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert os.name=='nt' and 'Could not find' in raw and '*.evm.mjs' in raw,'Unexpected contract-script failure'
+                  files=sorted(str(p) for p in Path('test-contracts').glob('*.evm.mjs'))
+                  assert len(files)==2
+                  q2,raw=run(['node','--test',*files])
+              assert re.search(r'(?m)^# tests 14\s*$',raw) and re.search(r'(?m)^# pass 14\s*$',raw) and re.search(r'(?m)^# fail 0\s*$',raw)
+              print('CONTRACT_SUITE '+json.dumps(dict(canonicalScriptExit=q.returncode,knownWindowsGlobFailure=fallback,explicitFileFallback=fallback,total=14,passed=14,failed=0)),flush=True)
+          elif mode=='original':
+              source=Path('src/attestation.ts')
+              test='test/epoch-cache-reset.test.ts'
+              fixed=source.read_bytes()
+              fixed_blob=git('hash-object','--path='+str(source),str(source))
+              test_blob=git('hash-object','--path='+test,test)
+              base=os.environ['BASE_SHA']
+              run(['git','fetch','origin',base,'--depth=1'])
+              try:
+                  source.write_bytes(subprocess.check_output(['git','show',base+':src/attestation.ts']))
+                  original_blob=git('hash-object','--path='+str(source),str(source))
+                  original_expected=git('rev-parse',base+':src/attestation.ts')
+                  assert original_blob==original_expected
+                  q,raw=run(['node','node_modules/vitest/vitest.mjs','run',test,'--reporter=json','--outputFile','epoch-cache-original.json'],False)
+                  data=json.loads(Path('epoch-cache-original.json').read_text())
+                  counts={k:data[k] for k in ['numTotalTests','numPassedTests','numFailedTests','numPendingTests']}
+                  assert q.returncode==1 and counts==dict(numTotalTests=7,numPassedTests=2,numFailedTests=5,numPendingTests=0),(q.returncode,counts)
+                  failed=[x for row in data['testResults'] for x in row['assertionResults'] if x['status']=='failed']
+                  assert len(failed)==5 and all(any(message.startswith('expected ') for message in x['failureMessages']) for x in failed),'Fixture/runtime failures are not business evidence'
+                  print('ORIGINAL_EPOCH_CACHE '+json.dumps(dict(counts=counts,sourceBlob=original_blob,testBlob=test_blob,failedNames=[x['fullName'] for x in failed])),flush=True)
+              finally:
+                  source.write_bytes(fixed)
+              assert git('hash-object','--path='+str(source),str(source))==fixed_blob
+              assert git('hash-object','--path='+test,test)==test_blob
+              run(['git','diff','--exit-code','--','src/attestation.ts',test])
+              print('FIXED_EPOCH_CACHE_RESTORED '+json.dumps(dict(sourceBlob=fixed_blob,testBlob=test_blob)),flush=True)
+          elif mode=='limitations':
+              package=json.loads(Path('package.json').read_text())
+              assert not package.get('dependencies',{}).get('eslint') and not package.get('devDependencies',{}).get('eslint')
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('BASELINE_LINT '+json.dumps(dict(available=False,reason='Declared ESLint command has no ESLint dependency; no lint pass claimed')),flush=True)
+          else:raise ValueError(mode)
+          PY
+      - name: Preserve manifests and disclose lint limitation
+        env:
+          CHECK_MODE: limitations
+          BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
+        run: |
+          python <<'PY'
+          """双平台验证适配器：只允许已确认的基线工具限制，不吞掉新的安装/测试错误。"""
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+          mode=os.environ['CHECK_MODE']
+          npm=['cmd','/c','npm'] if os.name=='nt' else ['npm']
+
+          def run(args,check=True):
+              q=subprocess.run(args,capture_output=True,text=True,encoding='utf-8',errors='replace')
+              raw=q.stdout+q.stderr
+              print(raw,flush=True)
+              if check:assert q.returncode==0,(args,q.returncode,raw[-1600:])
+              return q,raw
+
+          def git(*args):return subprocess.check_output(['git',*args]).decode().strip()
+
+          if mode=='install':
+              q,raw=run([*npm,'ci','--ignore-scripts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert 'EBADPLATFORM' in raw and 'fsevents' in raw and 'darwin' in raw,'Unexpected clean-install failure; no generic bypass'
+                  run([*npm,'install','--ignore-scripts','--package-lock=false'])
+              selected={}
+              lock=json.loads(Path('package-lock.json').read_text())
+              for name in ['viem','zod','vitest','ganache','typescript']:
+                  installed=json.loads(Path('node_modules',name,'package.json').read_text())['version']
+                  selected[name]=dict(installed=installed,locked=lock['packages']['node_modules/'+name]['version'])
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('DEPENDENCY_INSTALL '+json.dumps(dict(canonicalCleanExit=q.returncode,knownBaselineFseventsFailure=fallback,fallbackUsed=fallback,manifestsUnchanged=True,selectedVersions=selected)),flush=True)
+          elif mode=='contracts':
+              q,raw=run([*npm,'run','test:contracts'],False)
+              fallback=q.returncode!=0
+              if fallback:
+                  assert os.name=='nt' and 'Could not find' in raw and '*.evm.mjs' in raw,'Unexpected contract-script failure'
+                  files=sorted(str(p) for p in Path('test-contracts').glob('*.evm.mjs'))
+                  assert len(files)==2
+                  q2,raw=run(['node','--test',*files])
+              assert re.search(r'(?m)^# tests 14\s*$',raw) and re.search(r'(?m)^# pass 14\s*$',raw) and re.search(r'(?m)^# fail 0\s*$',raw)
+              print('CONTRACT_SUITE '+json.dumps(dict(canonicalScriptExit=q.returncode,knownWindowsGlobFailure=fallback,explicitFileFallback=fallback,total=14,passed=14,failed=0)),flush=True)
+          elif mode=='original':
+              source=Path('src/attestation.ts')
+              test='test/epoch-cache-reset.test.ts'
+              fixed=source.read_bytes()
+              fixed_blob=git('hash-object','--path='+str(source),str(source))
+              test_blob=git('hash-object','--path='+test,test)
+              base=os.environ['BASE_SHA']
+              run(['git','fetch','origin',base,'--depth=1'])
+              try:
+                  source.write_bytes(subprocess.check_output(['git','show',base+':src/attestation.ts']))
+                  original_blob=git('hash-object','--path='+str(source),str(source))
+                  original_expected=git('rev-parse',base+':src/attestation.ts')
+                  assert original_blob==original_expected
+                  q,raw=run(['node','node_modules/vitest/vitest.mjs','run',test,'--reporter=json','--outputFile','epoch-cache-original.json'],False)
+                  data=json.loads(Path('epoch-cache-original.json').read_text())
+                  counts={k:data[k] for k in ['numTotalTests','numPassedTests','numFailedTests','numPendingTests']}
+                  assert q.returncode==1 and counts==dict(numTotalTests=7,numPassedTests=2,numFailedTests=5,numPendingTests=0),(q.returncode,counts)
+                  failed=[x for row in data['testResults'] for x in row['assertionResults'] if x['status']=='failed']
+                  assert len(failed)==5 and all(any(message.startswith('expected ') for message in x['failureMessages']) for x in failed),'Fixture/runtime failures are not business evidence'
+                  print('ORIGINAL_EPOCH_CACHE '+json.dumps(dict(counts=counts,sourceBlob=original_blob,testBlob=test_blob,failedNames=[x['fullName'] for x in failed])),flush=True)
+              finally:
+                  source.write_bytes(fixed)
+              assert git('hash-object','--path='+str(source),str(source))==fixed_blob
+              assert git('hash-object','--path='+test,test)==test_blob
+              run(['git','diff','--exit-code','--','src/attestation.ts',test])
+              print('FIXED_EPOCH_CACHE_RESTORED '+json.dumps(dict(sourceBlob=fixed_blob,testBlob=test_blob)),flush=True)
+          elif mode=='limitations':
+              package=json.loads(Path('package.json').read_text())
+              assert not package.get('dependencies',{}).get('eslint') and not package.get('devDependencies',{}).get('eslint')
+              run(['git','diff','--exit-code','--','package.json','package-lock.json'])
+              print('BASELINE_LINT '+json.dumps(dict(available=False,reason='Declared ESLint command has no ESLint dependency; no lint pass claimed')),flush=True)
+          else:raise ValueError(mode)
+          PY
