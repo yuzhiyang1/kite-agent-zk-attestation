@@ -1,0 +1,48 @@
+name: Exact ownership supersession EVM regression validation
+on:
+  push:
+    branches: [codex/validate-zk-ownership-regression-20261204]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2a93c5c51dc50614384960b1a0d41e127e668a32
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "2a93c5c51dc50614384960b1a0d41e127e668a32"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Attempt existing canonical clean install
+        id: clean
+        continue-on-error: true
+        run: npm ci --ignore-scripts 2>&1 | tee canonical-install.log
+      - name: Documented installation fallback for baseline bundled fsevents platform metadata
+        if: steps.clean.outcome == 'failure'
+        run: |
+          grep -q 'EBADPLATFORM' canonical-install.log
+          grep -q 'fsevents' canonical-install.log
+          npm install --ignore-scripts --package-lock=false
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Full Vitest suite
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Private in-process EVM contract suite
+        run: node --test test-contracts/*.evm.mjs
+      - name: Verify tracked manifests remain unchanged
+        run: git diff --exit-code -- package.json package-lock.json
+      - name: Record existing lint dependency limitation
+        run: |
+          node -e "const p=require('./package.json'); if(!p.devDependencies.eslint && !p.dependencies.eslint) console.log('Baseline lint cannot be claimed: ESLint is absent from dependencies.'); else process.exit(1);"
