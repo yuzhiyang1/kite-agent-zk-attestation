@@ -18,15 +18,15 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: c11f05614020a8b820d818b59f15171347385ae1
+          ref: b5bf7df17962d61f9de7c636b7eec02a1e9965bf
       - name: Verify exact source
-        run: test "$(git rev-parse HEAD)" = "c11f05614020a8b820d818b59f15171347385ae1"
+        run: test "$(git rev-parse HEAD)" = "b5bf7df17962d61f9de7c636b7eec02a1e9965bf"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: 20
       - name: Baseline lint failure and complete fixed validation
         env:
-          SOURCE_SHA: c11f05614020a8b820d818b59f15171347385ae1
+          SOURCE_SHA: b5bf7df17962d61f9de7c636b7eec02a1e9965bf
           BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
           PYTHONUTF8: "1"
         run: |
@@ -70,11 +70,25 @@ jobs:
 
           def install(directory):
               original = {name: (directory / name).read_bytes() for name in ['package.json', 'package-lock.json']}
-              code, output = run([*npm, 'ci', '--ignore-scripts'], cwd=directory, check=False)
+              code, output = run([*npm, 'ci'], cwd=directory, check=False)
               fallback = code != 0
+              repair = None
               if fallback:
                   assert 'EBADPLATFORM' in output and 'fsevents' in output and 'darwin' in output, 'Unexpected install failure'
-                  run([*npm, 'install', '--ignore-scripts', '--package-lock=false'], cwd=directory)
+                  # 仅原版对照可临时补齐已证实缺失的可选标记；固定源码必须原npm ci直接通过。
+                  assert directory != root, 'Fixed source must install directly from its committed lock'
+                  lock_data = json.loads(original['package-lock.json'])
+                  key = 'node_modules/ganache/node_modules/fsevents'
+                  entry = lock_data['packages'][key]
+                  assert entry['version'] == '2.3.2' and entry['os'] == ['darwin'] and 'optional' not in entry
+                  assert lock_data['packages']['node_modules/ganache/node_modules/chokidar']['optionalDependencies']['fsevents'] == '~2.3.2'
+                  entry['optional'] = True
+                  try:
+                      (directory / 'package-lock.json').write_text(json.dumps(lock_data, indent=2) + '\n', encoding='utf-8')
+                      run([*npm, 'ci'], cwd=directory)
+                  finally:
+                      (directory / 'package-lock.json').write_bytes(original['package-lock.json'])
+                  repair = {'entry': key, 'optional': True, 'versionsChanged': False, 'originalLockRestored': True}
               assert all((directory / name).read_bytes() == value for name, value in original.items())
               lock = json.loads(original['package-lock.json'])
               versions = {}
@@ -85,7 +99,7 @@ jobs:
                   locked = lock['packages']['node_modules/' + name]['version']
                   assert installed == locked, ('critical dependency differs from recorded lock', name, installed, locked)
                   versions[name] = {'installed': installed, 'locked': locked}
-              return {'canonicalCleanExit': code, 'knownBaselineFseventsFailure': fallback, 'fallbackUsed': fallback, 'manifestsUnchanged': True, 'selectedVersions': versions}
+              return {'canonicalCleanExit': code, 'knownBaselineFseventsFailure': fallback, 'fallbackUsed': fallback, 'temporaryBaselineMetadataRepair': repair, 'manifestsUnchanged': True, 'selectedVersions': versions}
 
 
           def audit(directory, options):
