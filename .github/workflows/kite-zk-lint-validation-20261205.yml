@@ -1,0 +1,167 @@
+name: Exact ZK TypeScript lint validation
+on:
+  push:
+    branches: [codex/validate-zk-lint-20261205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: c11f05614020a8b820d818b59f15171347385ae1
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "c11f05614020a8b820d818b59f15171347385ae1"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 20
+      - name: Baseline lint failure and complete fixed validation
+        env:
+          SOURCE_SHA: c11f05614020a8b820d818b59f15171347385ae1
+          BASE_SHA: 93fba0c75e301efe2fad5d732a7cab6721d3f89b
+          PYTHONUTF8: "1"
+        run: |
+          python - <<'PY'
+          """双系统真实验证适配器：只适配已确认基线限制，每项限制单独输出，不吞新失败。"""
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          root = Path.cwd()
+          source = os.environ['SOURCE_SHA']
+          base = os.environ['BASE_SHA']
+          node = Path(shutil.which('node'))
+          npm_cli = node.parent / 'node_modules/npm/bin/npm-cli.js' if os.name == 'nt' else Path(shutil.which('npm')).resolve()
+          assert npm_cli.exists()
+          npm = [str(node), str(npm_cli)]
+          source_paths = ['README.md', 'package.json', 'package-lock.json', 'eslint.config.mjs', 'test/lint-entrypoint.test.ts']
+          critical = ['viem', 'zod', 'typescript', 'vitest', 'ganache', 'solc', 'dotenv', 'eslint', '@eslint/js', 'typescript-eslint']
+
+
+          def run(args, *, cwd=root, check=True):
+              q = subprocess.run(args, cwd=cwd, capture_output=True, text=True, encoding='utf-8', errors='replace')
+              output = q.stdout + q.stderr
+              print(output, end='', flush=True)
+              if check:
+                  assert q.returncode == 0, (args, q.returncode)
+              return q.returncode, output
+
+
+          def git(*args):
+              return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
+
+
+          def blob(path, name):
+              return git('hash-object', '--path=' + name, str(path))
+
+
+          def install(directory):
+              original = {name: (directory / name).read_bytes() for name in ['package.json', 'package-lock.json']}
+              code, output = run([*npm, 'ci', '--ignore-scripts'], cwd=directory, check=False)
+              fallback = code != 0
+              if fallback:
+                  assert 'EBADPLATFORM' in output and 'fsevents' in output and 'darwin' in output, 'Unexpected install failure'
+                  run([*npm, 'install', '--ignore-scripts', '--package-lock=false'], cwd=directory)
+              assert all((directory / name).read_bytes() == value for name, value in original.items())
+              lock = json.loads(original['package-lock.json'])
+              versions = {}
+              for name in critical:
+                  if 'node_modules/' + name not in lock['packages']:
+                      continue
+                  installed = json.loads((directory / 'node_modules' / name / 'package.json').read_text())['version']
+                  locked = lock['packages']['node_modules/' + name]['version']
+                  assert installed == locked, ('critical dependency differs from recorded lock', name, installed, locked)
+                  versions[name] = {'installed': installed, 'locked': locked}
+              return {'canonicalCleanExit': code, 'knownBaselineFseventsFailure': fallback, 'fallbackUsed': fallback, 'manifestsUnchanged': True, 'selectedVersions': versions}
+
+
+          def audit(directory, options):
+              q = subprocess.run([*npm, 'audit', '--package-lock-only', '--json', *options], cwd=directory, capture_output=True, text=True, encoding='utf-8', errors='replace')
+              print(q.stdout + q.stderr, end='', flush=True)
+              assert q.returncode in [0, 1]
+              data = json.loads(q.stdout)
+              assert 'vulnerabilities' in data['metadata']
+              return data
+
+
+          assert git('rev-parse', 'HEAD') == source
+          final_blobs = {name: git('rev-parse', source + ':' + name) for name in source_paths}
+          tracked_src = sorted(name for name in git('ls-files', '--', 'src').splitlines() if name.endswith('.ts'))
+          assert len(tracked_src) == 24
+          run(['git', 'fetch', 'origin', base, '--depth=1'])
+          with tempfile.TemporaryDirectory(prefix='kite-lint-baseline-') as temporary:
+              original = Path(temporary)
+              names = ['package.json', 'package-lock.json', *tracked_src]
+              for name in names:
+                  target = original / name
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  target.write_bytes(subprocess.check_output(['git', 'show', base + ':' + name], cwd=root))
+              baseline_blobs = {name: blob(original / name, name) for name in names}
+              assert all(value == git('rev-parse', base + ':' + name) for name, value in baseline_blobs.items())
+              before_install = install(original)
+              assert not (original / 'node_modules/eslint/package.json').exists()
+              before_exit, before_output = run([*npm, 'run', 'lint'], cwd=original, check=False)
+              lower = before_output.lower()
+              missing_command = 'eslint' in lower and ('not found' in lower or 'not recognized' in lower)
+              missing_config = ('configuration file' in lower or 'eslint.config' in lower) and ("couldn't find" in lower or 'could not find' in lower)
+              assert before_exit != 0 and (missing_command or missing_config), 'Original lint did not fail for the claimed missing tool/config'
+              baseline = {'source': base, 'install': before_install, 'lintExit': before_exit, 'missingToolOrConfig': True, 'localESLintAbsent': True, 'inputBlobs': baseline_blobs}
+              print('ZK_LINT_BASELINE ' + json.dumps(baseline), flush=True)
+              fixed_install = install(root)
+              lint_file = original / 'fixed-lint.json'
+              run([*npm, 'run', 'lint', '--', '--format', 'json', '--output-file', str(lint_file)])
+              lint_results = json.loads(lint_file.read_text(encoding='utf-8'))
+              actual = {Path(row['filePath']).relative_to(root).as_posix() for row in lint_results}
+              assert actual == set(tracked_src)
+              assert all(row['errorCount'] == row['fatalErrorCount'] == row['warningCount'] == 0 and not row['messages'] for row in lint_results)
+              run([*npm, 'run', 'typecheck'])
+              vitest_file = original / 'fixed-vitest.json'
+              run([*npm, 'test', '--', '--reporter=json', '--outputFile=' + str(vitest_file)])
+              vitest = json.loads(vitest_file.read_text(encoding='utf-8'))
+              assert vitest['success'] and vitest['numPassedTests'] == 214 and vitest['numFailedTests'] == vitest['numPendingTests'] == 0
+              regression = next(row for row in vitest['testResults'] if row['name'].replace('\\', '/').endswith('/test/lint-entrypoint.test.ts'))
+              assert len(regression['assertionResults']) == 5 and all(row['status'] == 'passed' for row in regression['assertionResults'])
+              run([*npm, 'run', 'build'])
+              contract_exit, contract_output = run([*npm, 'run', 'test:contracts'], check=False)
+              contract_fallback = contract_exit != 0
+              if contract_fallback:
+                  assert os.name == 'nt' and 'Could not find' in contract_output and '*.evm.mjs' in contract_output, 'Unexpected canonical EVM failure'
+                  files = sorted(str(path) for path in Path('test-contracts').glob('*.evm.mjs'))
+                  assert len(files) == 2
+                  _, contract_output = run([str(node), '--test', *files])
+              for key, value in [('tests', 14), ('pass', 14), ('fail', 0)]:
+                  assert re.search(r'(?m)^# ' + key + ' ' + str(value) + r'\s*$', contract_output)
+              audit_comparison = {}
+              for label, options in [('all', []), ('production', ['--omit=dev'])]:
+                  before_audit = audit(original, options)
+                  after_audit = audit(root, options)
+                  a, b = before_audit['vulnerabilities'], after_audit['vulnerabilities']
+                  assert set(a) == set(b)
+                  differences = []
+                  for name in a:
+                      assert set(a[name]) == set(b[name])
+                      changed = [key for key in a[name] if a[name][key] != b[name][key]]
+                      assert not changed or changed == ['effects'], (name, changed)
+                      if changed:
+                          assert set(b[name]['effects']) <= set(a[name]['effects']), 'new effects edge'
+                          differences.append({'package': name, 'beforeEffects': a[name]['effects'], 'afterEffects': b[name]['effects']})
+                  assert before_audit['metadata']['vulnerabilities'] == after_audit['metadata']['vulnerabilities']
+                  audit_comparison[label] = {'before': before_audit['metadata']['vulnerabilities'], 'after': after_audit['metadata']['vulnerabilities'], 'securityFindingsUnchanged': True, 'reverseEffectDifferences': differences}
+              assert all(blob(root / name, name) == value for name, value in final_blobs.items())
+              run(['git', 'diff', '--exit-code', '--', *source_paths])
+              result = {'source': source, 'base': base, 'node': run([str(node), '--version'])[1].strip(), 'platform': os.name, 'baseline': baseline, 'install': fixed_install, 'lint': {'sourceFiles': 24, 'errors': 0, 'warnings': 0, 'allTrackedSourceFilesCovered': True}, 'vitest': {'passed': 214, 'failed': 0, 'pending': 0, 'ruleTests': 5}, 'typecheckPassed': True, 'buildPassed': True, 'contracts': {'canonicalExit': contract_exit, 'knownWindowsGlobFailure': contract_fallback, 'explicitAllFilesFallback': contract_fallback, 'tests': 14, 'passed': 14, 'failed': 0}, 'auditComparison': audit_comparison, 'sourceBlobs': final_blobs, 'manifestsUnchanged': True, 'cleanAuditClaimed': False, 'cleanNpmCiClaimed': not fixed_install['fallbackUsed'], 'realPaymentOrRPCClaimed': False}
+              print('ZK_LINT_VALIDATION ' + json.dumps(result), flush=True)
+          PY
